@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -20,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -37,8 +39,47 @@ fun LanXferScreen(
     onToggleReceive: () -> Unit = {},
     onSendFileClick: () -> Unit = {},
     onSendMultipleClick: () -> Unit = {},
+    onConfirmPairing: () -> Unit = {},
+    onDismissPairing: () -> Unit = {},
+    onOpenVpnSettings: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    val pendingPeer = uiState.pendingPairingPeer
+    val pendingPin = uiState.pendingPairingPin
+    if (pendingPeer != null && pendingPin != null) {
+        val formattedPin = if (pendingPin.length == 6) {
+            "${pendingPin.substring(0, 3)} ${pendingPin.substring(3, 6)}"
+        } else {
+            pendingPin
+        }
+        AlertDialog(
+            onDismissRequest = onDismissPairing,
+            title = { Text("Verify Pairing PIN") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Confirm that ${pendingPeer.txt.deviceName} (${pendingPeer.hostAddress.hostAddress}:${pendingPeer.port}) shows the same 6-digit PIN:",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        text = formattedPin,
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = onConfirmPairing) {
+                    Text("Confirm & Trust")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissPairing) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
@@ -53,6 +94,13 @@ fun LanXferScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             WifiBandBanner(uiState.wifiBand)
+
+            if (uiState.isVpnActive || uiState.isVpnLockdownSuspected) {
+                VpnWarningBanner(
+                    lockdownSuspected = uiState.isVpnLockdownSuspected,
+                    onOpenVpnSettings = onOpenVpnSettings,
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -133,6 +181,50 @@ fun LanXferScreen(
                 ) {
                     Text("Send Multiple (TAR)")
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VpnWarningBanner(
+    lockdownSuspected: Boolean,
+    onOpenVpnSettings: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = if (lockdownSuspected) {
+                    "\"Block connections without VPN\" Terdeteksi"
+                } else {
+                    "VPN Aktif — Koneksi LAN Bisa Terblokir"
+                },
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = if (lockdownSuspected) {
+                    "Koneksi LAN ditolak OS (EACCES/EPERM) meskipun VPN sedang mati/dijeda (Trusted Network).\n" +
+                        "Buka Pengaturan VPN Android → ketuk ikon gerigi (⚙️) → matikan 'Block connections without VPN'."
+                } else {
+                    "Agar transfer tetap jalan tanpa mematikan VPN:\n" +
+                        "• Split-Tunnel / Bypass Apps: tambahkan LANXfer ke daftar Bypass di aplikasi VPN.\n" +
+                        "• Allow LAN: aktifkan opsi Allow LAN / Local Network di pengaturan VPN.\n" +
+                        "• Android VPN Settings: pastikan 'Block connections without VPN' tidak aktif."
+                },
+                style = MaterialTheme.typography.bodySmall,
+            )
+            OutlinedButton(onClick = onOpenVpnSettings) {
+                Text("Buka Pengaturan VPN")
             }
         }
     }

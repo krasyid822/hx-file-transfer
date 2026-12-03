@@ -1,10 +1,15 @@
 package com.lanxfer.ui
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.nsd.NsdManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.provider.Settings
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,11 +23,13 @@ import com.lanxfer.discovery.DiscoveryEvent
 import com.lanxfer.discovery.NsdDiscoveryManager
 import com.lanxfer.discovery.PeerInfo
 import com.lanxfer.discovery.WifiDiagnostics
+import com.lanxfer.network.PairingManager
 import com.lanxfer.network.SingleStreamTransferClient
 import com.lanxfer.network.SingleStreamTransferServer
 import com.lanxfer.network.TlsSecurityManager
 import com.lanxfer.network.WifiNetworkBinder
 import com.lanxfer.service.TransferForegroundService
+import com.lanxfer.storage.StagingStorageManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,11 +43,19 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var nsdDiscoveryManager: NsdDiscoveryManager
     private lateinit var wifiNetworkBinder: WifiNetworkBinder
+    private lateinit var wifiDiagnostics: WifiDiagnostics
 
     private var discoveryJob: Job? = null
     private var serverJob: Job? = null
     private var activeServer: SingleStreamTransferServer? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
+    private var pendingSendMultiple: Boolean? = null
+
+    private val permissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            viewModel.updateWifiDiagnostics(wifiDiagnostics.checkCurrentWifiBand())
+            viewModel.updateVpnStatus(wifiDiagnostics.isVpnActive())
+        }
 
     private val singleFilePicker =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -61,9 +76,11 @@ class MainActivity : ComponentActivity() {
 
         nsdDiscoveryManager = NsdDiscoveryManager(this)
         wifiNetworkBinder = WifiNetworkBinder(this)
+        wifiDiagnostics = WifiDiagnostics(this)
 
-        val wifiDiagnostics = WifiDiagnostics(this)
         viewModel.updateWifiDiagnostics(wifiDiagnostics.checkCurrentWifiBand())
+        viewModel.updateVpnStatus(wifiDiagnostics.isVpnActive())
+        requestRequiredPermissions()
 
         setContent {
             MaterialTheme {
@@ -73,11 +90,71 @@ class MainActivity : ComponentActivity() {
                     onSelectPeer = viewModel::selectPeer,
                     onToggleDiscovery = ::toggleDiscovery,
                     onToggleReceive = ::toggleReceiveServer,
-                    onSendFileClick = { singleFilePicker.launch(arrayOf("*/*")) },
-                    onSendMultipleClick = { multipleFilesPicker.launch(arrayOf("*/*")) },
+                    onSendFileClick = { launchSendPicker(multiple = false) },
+                    onSendMultipleClick = { launchSendPicker(multiple = true) },
+                    onConfirmPairing = {
+                        viewModel.confirmPairing()
+                        val multiple = pendingSendMultiple
+                        pendingSendMultiple = null
+                        if (multiple != null) {
+                            launchPicker(multiple)
+                        }
+                    },
+                    onDismissPairing = {
+                        pendingSendMultiple = null
+                        viewModel.dismissPairing()
+                    },
+                    onOpenVpnSettings = {
+                        startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+                    },
                 )
             }
         }
+    }
+
+    private fun requestRequiredPermissions() {
+        val needed = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+                add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            }
+            add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (needed.isNotEmpty()) {
+            permissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    private fun launchSendPicker(multiple: Boolean) {
+        val peer = viewModel.uiState.value.selectedPeer ?: run {
+            viewModel.onTransferError("Select a peer first")
+            return
+        }
+        val fp = peer.txt.fingerprint
+        if (fp.isNotBlank() && !viewModel.isPeerPaired(fp)) {
+            pendingSendMultiple = multiple
+            val pin = PairingManager.derivePairingPin(fp)
+            viewModel.requestPairingConfirmation(peer, pin)
+            return
+        }
+        launchPicker(multiple)
+    }
+
+    private fun launchPicker(multiple: Boolean) {
+        if (multiple) {
+            multipleFilesPicker.launch(arrayOf("*/*"))
+        } else {
+            singleFilePicker.launch(arrayOf("*/*"))
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.updateWifiDiagnostics(wifiDiagnostics.checkCurrentWifiBand())
+        viewModel.updateVpnStatus(wifiDiagnostics.isVpnActive())
     }
 
     override fun onDestroy() {
@@ -133,7 +210,71 @@ class MainActivity : ComponentActivity() {
         }
 
         val receiveDir = File(cacheDir, "received").apply { mkdirs() }
-        val server = SingleStreamTransferServer(port = 0, outputDir = receiveDir)
+        val stagingDir = File(cacheDir, "staging").apply { mkdirs() }
+        val serverIdentity = TlsSecurityManager.createOrLoadAndroidServerIdentity()
+
+        var receiveStartMs = 0L
+        var lastUiUpdateMs = 0L
+
+        val server = SingleStreamTransferServer(
+            outputDir = receiveDir,
+            port = 0,
+            stagingDir = stagingDir,
+            sslContext = serverIdentity.sslContext,
+            onTransferStarted = { fileName, totalBytes, activeStreams ->
+                receiveStartMs = SystemClock.elapsedRealtime()
+                lastUiUpdateMs = 0L
+                runOnUiThread {
+                    viewModel.onTransferStarted(fileName, totalBytes, activeStreams)
+                }
+            },
+            onProgress = { fileName, bytesTransferred, totalBytes, activeStreams ->
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastUiUpdateMs >= 150L || bytesTransferred >= totalBytes) {
+                    lastUiUpdateMs = now
+                    val elapsedMs = (now - receiveStartMs).coerceAtLeast(1L)
+                    val speedMBps = TransferSpeedMeter.calculateMBps(bytesTransferred, elapsedMs)
+                    val percent = if (totalBytes > 0L) ((bytesTransferred * 100L) / totalBytes).toInt() else 0
+                    runOnUiThread {
+                        viewModel.onTransferProgress(
+                            fileName = fileName,
+                            bytesTransferred = bytesTransferred,
+                            totalBytes = totalBytes,
+                            speedMBps = speedMBps,
+                            activeStreams = activeStreams,
+                        )
+                        startService(
+                            TransferForegroundService.updateProgressIntent(
+                                this@MainActivity,
+                                fileName,
+                                percent,
+                                speedMBps,
+                            ),
+                        )
+                    }
+                }
+            },
+            onFileReceived = { file, relativePath ->
+                val displayName = File(relativePath).name.ifBlank { file.name }
+                StagingStorageManager.publishStagedFileToMediaStore(
+                    context = this@MainActivity,
+                    stagingFile = file,
+                    displayName = displayName,
+                )
+            },
+            onTransferCompleted = { fileName, totalBytes, activeStreams ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - receiveStartMs).coerceAtLeast(1L)
+                val speedMBps = TransferSpeedMeter.calculateMBps(totalBytes, elapsedMs)
+                runOnUiThread {
+                    viewModel.onTransferCompleted(fileName, totalBytes, speedMBps, activeStreams)
+                }
+            },
+            onError = { msg ->
+                runOnUiThread {
+                    viewModel.onTransferError(msg)
+                }
+            },
+        )
         activeServer = server
 
         serverJob = lifecycleScope.launch {
@@ -147,8 +288,9 @@ class MainActivity : ComponentActivity() {
                     serviceName = "lanxfer-$deviceName",
                     port = server.localPort,
                     deviceName = deviceName,
-                    fingerprint = "",
+                    fingerprint = serverIdentity.fingerprintHex,
                 )
+                viewModel.setPairingPin(PairingManager.derivePairingPin(serverIdentity.fingerprintHex))
                 viewModel.setReceiving(true, server.localPort)
                 server.run(this)
             } catch (e: CancellationException) {
@@ -171,6 +313,7 @@ class MainActivity : ComponentActivity() {
         serverJob?.cancel()
         serverJob = null
         viewModel.setReceiving(false, null)
+        viewModel.setPairingPin(null)
         stopService(TransferForegroundService.stopIntent(this))
     }
 
@@ -212,7 +355,35 @@ class MainActivity : ComponentActivity() {
                     ?.let { TlsSecurityManager.createClientSslContext(it) }
 
                 val deviceName = Build.MODEL ?: "Android"
-                val startTimeMs = System.currentTimeMillis()
+                val startTimeMs = SystemClock.elapsedRealtime()
+                var lastUiUpdateMs = 0L
+
+                val progressCallback: (Long, Long) -> Unit = { bytesTransferred, total ->
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastUiUpdateMs >= 150L || bytesTransferred >= total) {
+                        lastUiUpdateMs = now
+                        val elapsedMs = (now - startTimeMs).coerceAtLeast(1L)
+                        val speedMBps = TransferSpeedMeter.calculateMBps(bytesTransferred, elapsedMs)
+                        val percent = if (total > 0L) ((bytesTransferred * 100L) / total).toInt() else 0
+                        runOnUiThread {
+                            viewModel.onTransferProgress(
+                                fileName = displayName,
+                                bytesTransferred = bytesTransferred,
+                                totalBytes = total,
+                                speedMBps = speedMBps,
+                                activeStreams = activeStreams,
+                            )
+                            startService(
+                                TransferForegroundService.updateProgressIntent(
+                                    this@MainActivity,
+                                    displayName,
+                                    percent,
+                                    speedMBps,
+                                ),
+                            )
+                        }
+                    }
+                }
 
                 val result = withContext(Dispatchers.IO) {
                     if (stagedFiles.size > 1) {
@@ -224,6 +395,8 @@ class MainActivity : ComponentActivity() {
                             deviceId = deviceName,
                             deviceName = deviceName,
                             wifiNetworkBinder = wifiNetworkBinder,
+                            sslContext = sslContext,
+                            onProgress = progressCallback,
                         )
                     } else if (totalBytes > PARALLEL_THRESHOLD_BYTES) {
                         SingleStreamTransferClient.sendFileParallel(
@@ -234,6 +407,8 @@ class MainActivity : ComponentActivity() {
                             deviceName = deviceName,
                             maxStreams = 4,
                             wifiNetworkBinder = wifiNetworkBinder,
+                            sslContext = sslContext,
+                            onProgress = progressCallback,
                         )
                     } else {
                         SingleStreamTransferClient.sendSingleFile(
@@ -244,11 +419,12 @@ class MainActivity : ComponentActivity() {
                             deviceName = deviceName,
                             wifiNetworkBinder = wifiNetworkBinder,
                             sslContext = sslContext,
+                            onProgress = progressCallback,
                         )
                     }
                 }
 
-                val elapsedMs = (System.currentTimeMillis() - startTimeMs).coerceAtLeast(1L)
+                val elapsedMs = (SystemClock.elapsedRealtime() - startTimeMs).coerceAtLeast(1L)
                 val speedMBps = TransferSpeedMeter.calculateMBps(result.bytesTransferred, elapsedMs)
                 viewModel.onTransferCompleted(
                     fileName = displayName,
@@ -259,7 +435,17 @@ class MainActivity : ComponentActivity() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                viewModel.onTransferError(e.message ?: "Transfer failed")
+                val rawMsg = e.message ?: "Transfer failed"
+                val isPermissionBlocked =
+                    rawMsg.contains("eacces", ignoreCase = true) ||
+                        rawMsg.contains("eperm", ignoreCase = true)
+                val msg = if (isPermissionBlocked) {
+                    viewModel.setVpnLockdownSuspected(true)
+                    "$rawMsg\n(Kemungkinan 'Block connections without VPN' aktif di Pengaturan VPN Android — matikan opsi tersebut agar LAN tidak diblokir)"
+                } else {
+                    rawMsg
+                }
+                viewModel.onTransferError(msg)
             } finally {
                 stopService(TransferForegroundService.stopIntent(this@MainActivity))
                 withContext(Dispatchers.IO) {

@@ -19,6 +19,20 @@ class WifiDiagnostics(context: Context) {
         return evaluateWifiFrequency(frequency)
     }
 
+    @Suppress("DEPRECATION")
+    fun isVpnActive(): Boolean {
+        val activeCaps = connectivityManager.activeNetwork?.let {
+            connectivityManager.getNetworkCapabilities(it)
+        }
+        if (activeCaps != null && activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            return true
+        }
+        return connectivityManager.allNetworks.any { network ->
+            val caps = connectivityManager.getNetworkCapabilities(network)
+            caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }
+    }
+
     private fun readCurrentWifiFrequencyMhz(): Int? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val activeNetwork = connectivityManager.activeNetwork

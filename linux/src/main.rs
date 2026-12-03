@@ -16,6 +16,7 @@ use lanxfer_linux::tls::{
 use lanxfer_linux::transfer::{
     hex_encode, send_file_parallel_with_tls, send_single_file_with_tls, send_tar_stream_with_tls,
 };
+use lanxfer_linux::tui::run_tui;
 use tokio::sync::{oneshot, watch};
 use tokio_rustls::TlsConnector;
 
@@ -40,6 +41,10 @@ enum CliCommand {
     Ipc {
         socket: PathBuf,
         action: IpcAction,
+    },
+    Tui {
+        output_dir: PathBuf,
+        device_name: String,
     },
     Help,
 }
@@ -198,6 +203,31 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 action: action.ok_or("ipc requires action: status | shutdown")?,
             })
         }
+        "tui" => {
+            let mut output_dir = PathBuf::from(".");
+            let mut device_name = "lanxfer-linux".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--output-dir" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("--output-dir requires a value")?;
+                        output_dir = PathBuf::from(val);
+                    }
+                    "--device-name" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("--device-name requires a value")?;
+                        device_name = val.clone();
+                    }
+                    other => return Err(format!("unknown tui option: {other}")),
+                }
+                i += 1;
+            }
+            Ok(CliCommand::Tui {
+                output_dir,
+                device_name,
+            })
+        }
         other => Err(format!("unknown command: {other}")),
     }
 }
@@ -209,6 +239,7 @@ fn print_usage() {
          \tlanxfer-linux daemon [--port <u16>] [--output-dir <path>] [--device-name <name>] [--ipc-socket <path>]\n\
          \tlanxfer-linux send --target <host:port> --file <path> [--file <path>...] [--fingerprint <hex>] [--streams <1..4>] [--tar]\n\
          \tlanxfer-linux discover [--timeout <secs>]\n\
+         \tlanxfer-linux tui [--output-dir <path>] [--device-name <name>]\n\
          \tlanxfer-linux ipc --socket <path> <status|shutdown>\n\
          \tlanxfer-linux help"
     );
@@ -253,6 +284,10 @@ async fn run_command(cmd: CliCommand) -> Result<(), String> {
         } => run_send(&target, &files, fingerprint.as_deref(), streams, tar).await,
         CliCommand::Discover { timeout_secs } => run_discover(timeout_secs).await,
         CliCommand::Ipc { socket, action } => run_ipc(&socket, action).await,
+        CliCommand::Tui {
+            output_dir,
+            device_name,
+        } => run_tui(output_dir, device_name).await,
     }
 }
 
@@ -344,6 +379,68 @@ async fn run_daemon(
 
 const PARALLEL_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 
+fn expand_tilde(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    } else if s == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_recursive(&path, out)?;
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn expand_input_paths(inputs: &[PathBuf]) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let mut expanded_files = Vec::new();
+    let mut single_dir_base: Option<PathBuf> = None;
+
+    for raw in inputs {
+        let path = expand_tilde(raw);
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+        if meta.is_dir() {
+            if inputs.len() == 1 {
+                single_dir_base = Some(path.clone());
+            }
+            collect_files_recursive(&path, &mut expanded_files)?;
+        } else if meta.is_file() {
+            expanded_files.push(path);
+        }
+    }
+
+    if expanded_files.is_empty() {
+        return Err("no regular files found in the specified path(s)".to_string());
+    }
+
+    let base_dir = single_dir_base.unwrap_or_else(|| {
+        expanded_files[0]
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    });
+
+    Ok((base_dir, expanded_files))
+}
+
 async fn run_send(
     target: &str,
     files: &[PathBuf],
@@ -363,34 +460,30 @@ async fn run_send(
         None => None,
     };
 
-    let mut sizes = Vec::with_capacity(files.len());
-    for f in files {
+    let (base_dir, resolved_files) = expand_input_paths(files)?;
+    let mut sizes = Vec::with_capacity(resolved_files.len());
+    for f in &resolved_files {
         let meta = tokio::fs::metadata(f)
             .await
             .map_err(|e| format!("failed to stat {}: {e}", f.display()))?;
         sizes.push(meta.len());
     }
 
-    let use_tar = force_tar || files.len() > 1 || should_use_tar_stream(&sizes);
+    let use_tar = force_tar || resolved_files.len() > 1 || should_use_tar_stream(&sizes);
     let start = Instant::now();
 
-    let result = if use_tar {
-        let base_dir = files[0]
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+    let send_res = if use_tar {
         send_tar_stream_with_tls(
             addr,
-            base_dir,
-            files,
+            &base_dir,
+            &resolved_files,
             "lanxfer-linux",
             "linux",
             tls_connector,
         )
         .await
-        .map_err(|e| e.to_string())?
     } else {
-        let file = &files[0];
+        let file = &resolved_files[0];
         let size = sizes[0];
         let chosen_streams = streams.unwrap_or(if size > PARALLEL_THRESHOLD_BYTES { 4 } else { 1 });
         if chosen_streams > 1 {
@@ -403,13 +496,19 @@ async fn run_send(
                 tls_connector,
             )
             .await
-            .map_err(|e| e.to_string())?
         } else {
-            send_single_file_with_tls(addr, file, "lanxfer-linux", "linux", tls_connector)
-                .await
-                .map_err(|e| e.to_string())?
+            send_single_file_with_tls(addr, file, "lanxfer-linux", "linux", tls_connector).await
         }
     };
+
+    let result = send_res.map_err(|e| {
+        let msg = e.to_string();
+        if fingerprint.is_none() && msg.contains("early eof") {
+            format!("{msg} (hint: peer may require TLS 1.3; pass --fingerprint <hex> or use 'lanxfer-linux tui')")
+        } else {
+            msg
+        }
+    })?;
 
     let elapsed = start.elapsed().as_secs_f64().max(1e-6);
     let mbps = (result.bytes_transferred as f64 / (1024.0 * 1024.0)) / elapsed;

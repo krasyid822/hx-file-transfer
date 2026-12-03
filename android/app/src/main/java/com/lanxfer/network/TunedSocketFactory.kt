@@ -5,6 +5,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 
 object TunedSocketFactory {
@@ -28,6 +29,7 @@ object TunedSocketFactory {
         wifiNetworkBinder?.bindSocketToWifi(socket)
         socket.connect(InetSocketAddress(address, port), connectTimeoutMs)
         socket.tcpNoDelay = true
+        socket.keepAlive = true
         return socket
     }
 
@@ -44,11 +46,29 @@ object TunedSocketFactory {
     }
 
     /**
+     * Creates an unbound [SSLServerSocket], tunes `SO_REUSEADDR` and `SO_RCVBUF` to 2 MB,
+     * configures TLS 1.3 + preferred cipher suites BEFORE calling `bind()`.
+     */
+    fun createBoundTlsServerSocket(
+        port: Int = 0,
+        sslContext: SSLContext,
+        backlog: Int = 128,
+    ): SSLServerSocket {
+        val serverSocket = sslContext.serverSocketFactory.createServerSocket() as SSLServerSocket
+        serverSocket.reuseAddress = true
+        serverSocket.receiveBufferSize = SOCKET_BUFFER_SIZE
+        serverSocket.enabledProtocols = arrayOf(TlsSecurityManager.PREFERRED_TLS_PROTOCOL)
+        serverSocket.bind(InetSocketAddress(port), backlog)
+        return serverSocket
+    }
+
+    /**
      * Accepts a connection from [serverSocket] and enables `TCP_NODELAY`.
      */
     fun acceptTunedSocket(serverSocket: ServerSocket): Socket {
         val socket = serverSocket.accept()
         socket.tcpNoDelay = true
+        socket.keepAlive = true
         return socket
     }
 

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=LANXfer
+Comment=High-Speed Cross-Platform LAN File Transfer TUI
+Exec=sh -c 'lanxfer-linux tui --output-dir "$(xdg-user-dir DOWNLOAD 2>/dev/null || echo "$HOME")"'
+Icon=lanxfer.svg
+Terminal=true
+Type=Application
+Categories=Network;FileTransfer;Utility;

@@ -16,6 +16,14 @@ class TransferViewModel : ViewModel() {
         _uiState.update { it.copy(wifiBand = diag) }
     }
 
+    fun updateVpnStatus(active: Boolean) {
+        _uiState.update { it.copy(isVpnActive = active) }
+    }
+
+    fun setVpnLockdownSuspected(suspected: Boolean) {
+        _uiState.update { it.copy(isVpnLockdownSuspected = suspected) }
+    }
+
     fun updatePeers(peers: List<PeerInfo>) {
         _uiState.update { current ->
             val selected = current.selectedPeer?.let { prev ->
@@ -31,6 +39,41 @@ class TransferViewModel : ViewModel() {
 
     fun setPairingPin(pin: String?) {
         _uiState.update { it.copy(pairingPin = pin) }
+    }
+
+    fun isPeerPaired(fingerprint: String): Boolean {
+        if (fingerprint.isBlank()) return true
+        return fingerprint.lowercase() in _uiState.value.pairedFingerprints
+    }
+
+    fun requestPairingConfirmation(peer: PeerInfo, pin: String) {
+        _uiState.update {
+            it.copy(
+                pendingPairingPeer = peer,
+                pendingPairingPin = pin,
+            )
+        }
+    }
+
+    fun confirmPairing() {
+        _uiState.update { current ->
+            val fp = current.pendingPairingPeer?.txt?.fingerprint?.lowercase().orEmpty()
+            val updated = if (fp.isNotBlank()) current.pairedFingerprints + fp else current.pairedFingerprints
+            current.copy(
+                pairedFingerprints = updated,
+                pendingPairingPeer = null,
+                pendingPairingPin = null,
+            )
+        }
+    }
+
+    fun dismissPairing() {
+        _uiState.update {
+            it.copy(
+                pendingPairingPeer = null,
+                pendingPairingPin = null,
+            )
+        }
     }
 
     fun setDiscovering(discovering: Boolean) {
@@ -51,6 +94,7 @@ class TransferViewModel : ViewModel() {
             it.copy(
                 phase = TransferPhase.TRANSFERRING,
                 errorMessage = null,
+                isVpnLockdownSuspected = false,
                 progress = TransferProgress(
                     fileName = fileName,
                     bytesTransferred = 0L,
@@ -87,6 +131,7 @@ class TransferViewModel : ViewModel() {
         _uiState.update {
             it.copy(
                 phase = TransferPhase.COMPLETED,
+                isVpnLockdownSuspected = false,
                 progress = TransferProgress(
                     fileName = fileName,
                     bytesTransferred = totalBytes,

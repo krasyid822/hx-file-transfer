@@ -188,3 +188,11 @@ Jalankan perintah berikut di terminal direktori utama proyek untuk memicu pengun
 ## Optimasi
 
 Optimasi ukuran paket pada mode rilis yang menggunakan format **Universal APK** tetap memerlukan konfigurasi penyusutan kode dan aset dengan cara mengaktifkan R8 (*Code Shrinking* + *Obfuscation*), *Resource Shrinking*, serta menyertakan berkas aturan ProGuard pada blok `release`. Ukuran berkas Universal APK dapat ditekan lebih jauh melalui pemangkasan terjemahan bawaan dari *library* pihak ketiga, konversi aset gambar PNG atau JPG menjadi format WebP, penggunaan *XML Vector* untuk ikon sederhana, serta penghapusan `debugSymbolLevel` dari paket akhir. Sebagai langkah mitigasi, pengujian menyeluruh pada *build* rilis wajib dilakukan sebelum publikasi karena pengaktifan `isMinifyEnabled = true` berpotensi memicu *crash* seperti `ClassNotFoundException` atau `NoSuchFieldException` pada *library* berbasis *reflection* (misalnya Gson, Retrofit, atau Moshi versi lama) apabila aturan *keep* di dalam `proguard-rules.pro` belum terkonfigurasi dengan tepat.
+
+## Keystore untuk build Release
+
+ada di /home/rasyidk/vscode/my-keystore/developer-keystore.p12
+
+## Release build
+
+cd android; env LANXFER_KEYSTORE_PW="PASSWORD_KEYSTORE_ANDA" LANXFER_KEY_ALIAS="nama-alias" ./gradlew assembleRelease; cd ..

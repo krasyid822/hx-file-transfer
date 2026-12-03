@@ -26,7 +26,9 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
 
 data class TransferResult(
     val transferId: String,
@@ -84,6 +86,7 @@ object SingleStreamTransferClient {
         deviceName: String,
         wifiNetworkBinder: WifiNetworkBinder? = null,
         sslContext: SSLContext? = null,
+        onProgress: ((bytesTransferred: Long, totalBytes: Long) -> Unit)? = null,
     ): TransferResult = withContext(Dispatchers.IO) {
         require(file.exists() && file.isFile) { "File does not exist: ${file.absolutePath}" }
         val fileSize = file.length()
@@ -196,6 +199,7 @@ object SingleStreamTransferClient {
 
                         workerOut.write(frameBuf, 0, ProtocolConstants.HEADER_LEN + payloadLen)
                         totalSent += read
+                        onProgress?.invoke(totalSent, fileSize)
                     }
                 }
                 workerOut.flush()
@@ -207,26 +211,27 @@ object SingleStreamTransferClient {
                     sha256 = digestBytes,
                 )
                 ProtocolCodec.writeFrame(workerOut, MessageType.SEGMENT_COMPLETE, complete.encode())
-            }
+                workerOut.flush()
 
-            // 5. Await TRANSFER_ACK or ERROR on control stream
-            val (ackType, ackLen) = ProtocolCodec.readFrame(ctrlIn, ctrlBuf)
-            when (ackType) {
-                MessageType.TRANSFER_ACK -> {
-                    val ack = ProtocolCodec.decodeJson<TransferAckPayload>(ctrlBuf, 0, ackLen)
-                    TransferResult(
-                        transferId = ack.transferId,
-                        file = file,
-                        bytesTransferred = totalSent,
-                        sha256 = digestBytes,
-                        verified = ack.verified,
-                    )
+                // 5. Await TRANSFER_ACK or ERROR on control stream while worker socket stays open
+                val (ackType, ackLen) = ProtocolCodec.readFrame(ctrlIn, ctrlBuf)
+                when (ackType) {
+                    MessageType.TRANSFER_ACK -> {
+                        val ack = ProtocolCodec.decodeJson<TransferAckPayload>(ctrlBuf, 0, ackLen)
+                        TransferResult(
+                            transferId = ack.transferId,
+                            file = file,
+                            bytesTransferred = totalSent,
+                            sha256 = digestBytes,
+                            verified = ack.verified,
+                        )
+                    }
+                    MessageType.ERROR -> {
+                        val err = ProtocolCodec.decodeJson<ErrorPayload>(ctrlBuf, 0, ackLen)
+                        throw TransferException(err.code, err.message)
+                    }
+                    else -> throw TransferException("UNEXPECTED_MESSAGE", "Expected TRANSFER_ACK, got $ackType")
                 }
-                MessageType.ERROR -> {
-                    val err = ProtocolCodec.decodeJson<ErrorPayload>(ctrlBuf, 0, ackLen)
-                    throw TransferException(err.code, err.message)
-                }
-                else -> throw TransferException("UNEXPECTED_MESSAGE", "Expected TRANSFER_ACK, got $ackType")
             }
         }
     }
@@ -239,16 +244,19 @@ object SingleStreamTransferClient {
         deviceName: String,
         maxStreams: Int = SingleStreamTransferServer.MAX_PARALLEL_STREAMS,
         wifiNetworkBinder: WifiNetworkBinder? = null,
+        sslContext: SSLContext? = null,
+        onProgress: ((bytesTransferred: Long, totalBytes: Long) -> Unit)? = null,
     ): TransferResult = withContext(Dispatchers.IO) {
         require(file.exists() && file.isFile) { "File does not exist: ${file.absolutePath}" }
         val fileSize = file.length()
         val transferUuid = UUID.randomUUID()
         val transferIdStr = transferUuid.toString()
 
-        TunedSocketFactory.createAndConnectClientSocket(
+        connectSocket(
             address = address,
             port = port,
             wifiNetworkBinder = wifiNetworkBinder,
+            sslContext = sslContext,
         ).use { ctrlSocket ->
             val ctrlIn = DataInputStream(BufferedInputStream(ctrlSocket.getInputStream()))
             val ctrlOut = ctrlSocket.getOutputStream()
@@ -295,6 +303,7 @@ object SingleStreamTransferClient {
             }
 
             val transferIdBytes = uuidToBytes(transferUuid)
+            val transferredCounter = AtomicLong(0L)
             val results = coroutineScope {
                 accept.segments.map { seg ->
                     async(Dispatchers.IO) {
@@ -306,31 +315,39 @@ object SingleStreamTransferClient {
                             transferIdBytes = transferIdBytes,
                             seg = seg,
                             wifiNetworkBinder = wifiNetworkBinder,
+                            sslContext = sslContext,
+                            transferredCounter = transferredCounter,
+                            totalBytes = fileSize,
+                            onProgress = onProgress,
                         )
                     }
                 }.awaitAll()
             }
 
-            val totalSent = results.sumOf { it.first }
-            val lastDigest = results.last().second
+            try {
+                val totalSent = results.sumOf { it.first }
+                val lastDigest = results.last().second
 
-            val (ackType, ackLen) = ProtocolCodec.readFrame(ctrlIn, ctrlBuf)
-            when (ackType) {
-                MessageType.TRANSFER_ACK -> {
-                    val ack = ProtocolCodec.decodeJson<TransferAckPayload>(ctrlBuf, 0, ackLen)
-                    TransferResult(
-                        transferId = ack.transferId,
-                        file = file,
-                        bytesTransferred = totalSent,
-                        sha256 = lastDigest,
-                        verified = ack.verified,
-                    )
+                val (ackType, ackLen) = ProtocolCodec.readFrame(ctrlIn, ctrlBuf)
+                when (ackType) {
+                    MessageType.TRANSFER_ACK -> {
+                        val ack = ProtocolCodec.decodeJson<TransferAckPayload>(ctrlBuf, 0, ackLen)
+                        TransferResult(
+                            transferId = ack.transferId,
+                            file = file,
+                            bytesTransferred = totalSent,
+                            sha256 = lastDigest,
+                            verified = ack.verified,
+                        )
+                    }
+                    MessageType.ERROR -> {
+                        val err = ProtocolCodec.decodeJson<ErrorPayload>(ctrlBuf, 0, ackLen)
+                        throw TransferException(err.code, err.message)
+                    }
+                    else -> throw TransferException("UNEXPECTED_MESSAGE", "Expected TRANSFER_ACK, got $ackType")
                 }
-                MessageType.ERROR -> {
-                    val err = ProtocolCodec.decodeJson<ErrorPayload>(ctrlBuf, 0, ackLen)
-                    throw TransferException(err.code, err.message)
-                }
-                else -> throw TransferException("UNEXPECTED_MESSAGE", "Expected TRANSFER_ACK, got $ackType")
+            } finally {
+                results.forEach { (_, _, sock) -> runCatching { sock.close() } }
             }
         }
     }
@@ -343,12 +360,18 @@ object SingleStreamTransferClient {
         transferIdBytes: ByteArray,
         seg: SegmentAssignment,
         wifiNetworkBinder: WifiNetworkBinder?,
-    ): Pair<Long, ByteArray> {
-        TunedSocketFactory.createAndConnectClientSocket(
+        sslContext: SSLContext? = null,
+        transferredCounter: AtomicLong? = null,
+        totalBytes: Long = 0L,
+        onProgress: ((Long, Long) -> Unit)? = null,
+    ): Triple<Long, ByteArray, Socket> {
+        val workerSocket = connectSocket(
             address = address,
             port = port,
             wifiNetworkBinder = wifiNetworkBinder,
-        ).use { workerSocket ->
+            sslContext = sslContext,
+        )
+        try {
             val workerOut = workerSocket.getOutputStream()
             val auth = WorkerAuthPayload(
                 sessionToken = sessionTokenBytes,
@@ -386,6 +409,9 @@ object SingleStreamTransferClient {
                     workerOut.write(frameBuf, 0, ProtocolConstants.HEADER_LEN + payloadLen)
                     offset += read
                     remaining -= read
+                    if (transferredCounter != null) {
+                        onProgress?.invoke(transferredCounter.addAndGet(read.toLong()), totalBytes)
+                    }
                 }
             }
             workerOut.flush()
@@ -397,7 +423,11 @@ object SingleStreamTransferClient {
                 sha256 = digestBytes,
             )
             ProtocolCodec.writeFrame(workerOut, MessageType.SEGMENT_COMPLETE, complete.encode())
-            return (seg.endOffset - seg.startOffset) to digestBytes
+            workerOut.flush()
+            return Triple(seg.endOffset - seg.startOffset, digestBytes, workerSocket)
+        } catch (e: Exception) {
+            runCatching { workerSocket.close() }
+            throw e
         }
     }
 
@@ -410,6 +440,7 @@ object SingleStreamTransferClient {
         deviceName: String,
         wifiNetworkBinder: WifiNetworkBinder? = null,
         sslContext: SSLContext? = null,
+        onProgress: ((bytesTransferred: Long, totalBytes: Long) -> Unit)? = null,
     ): TransferResult = withContext(Dispatchers.IO) {
         val basePath = baseDir.toPath()
         val entries = files.mapIndexed { idx, f ->
@@ -420,10 +451,11 @@ object SingleStreamTransferClient {
         val transferUuid = UUID.randomUUID()
         val transferIdStr = transferUuid.toString()
 
-        TunedSocketFactory.createAndConnectClientSocket(
+        connectSocket(
             address = address,
             port = port,
             wifiNetworkBinder = wifiNetworkBinder,
+            sslContext = sslContext,
         ).use { ctrlSocket ->
             val ctrlIn = DataInputStream(BufferedInputStream(ctrlSocket.getInputStream()))
             val ctrlOut = ctrlSocket.getOutputStream()
@@ -498,6 +530,7 @@ object SingleStreamTransferClient {
                     workerOut.write(frameBuf, 0, ProtocolConstants.HEADER_LEN + payloadLen)
                     tarOffset += streamPos
                     streamPos = 0
+                    onProgress?.invoke(tarOffset, totalTarBytes)
                 }
 
                 fun pushBytes(src: ByteArray, len: Int = src.size) {
@@ -545,25 +578,26 @@ object SingleStreamTransferClient {
                     sha256 = digestBytes,
                 )
                 ProtocolCodec.writeFrame(workerOut, MessageType.SEGMENT_COMPLETE, complete.encode())
-            }
+                workerOut.flush()
 
-            val (ackType, ackLen) = ProtocolCodec.readFrame(ctrlIn, ctrlBuf)
-            when (ackType) {
-                MessageType.TRANSFER_ACK -> {
-                    val ack = ProtocolCodec.decodeJson<TransferAckPayload>(ctrlBuf, 0, ackLen)
-                    TransferResult(
-                        transferId = ack.transferId,
-                        file = baseDir,
-                        bytesTransferred = tarOffset,
-                        sha256 = digestBytes,
-                        verified = ack.verified,
-                    )
+                val (ackType, ackLen) = ProtocolCodec.readFrame(ctrlIn, ctrlBuf)
+                when (ackType) {
+                    MessageType.TRANSFER_ACK -> {
+                        val ack = ProtocolCodec.decodeJson<TransferAckPayload>(ctrlBuf, 0, ackLen)
+                        TransferResult(
+                            transferId = ack.transferId,
+                            file = baseDir,
+                            bytesTransferred = tarOffset,
+                            sha256 = digestBytes,
+                            verified = ack.verified,
+                        )
+                    }
+                    MessageType.ERROR -> {
+                        val err = ProtocolCodec.decodeJson<ErrorPayload>(ctrlBuf, 0, ackLen)
+                        throw TransferException(err.code, err.message)
+                    }
+                    else -> throw TransferException("UNEXPECTED_MESSAGE", "Expected TRANSFER_ACK, got $ackType")
                 }
-                MessageType.ERROR -> {
-                    val err = ProtocolCodec.decodeJson<ErrorPayload>(ctrlBuf, 0, ackLen)
-                    throw TransferException(err.code, err.message)
-                }
-                else -> throw TransferException("UNEXPECTED_MESSAGE", "Expected TRANSFER_ACK, got $ackType")
             }
         }
     }
@@ -574,8 +608,17 @@ class SingleStreamTransferServer(
     port: Int = 0,
     private val stagingDir: File? = null,
     private val sslContext: SSLContext? = null,
+    private val onTransferStarted: ((fileName: String, totalBytes: Long, activeStreams: Int) -> Unit)? = null,
+    private val onProgress: ((fileName: String, bytesTransferred: Long, totalBytes: Long, activeStreams: Int) -> Unit)? = null,
+    private val onFileReceived: ((file: File, relativePath: String) -> Unit)? = null,
+    private val onTransferCompleted: ((fileName: String, totalBytes: Long, activeStreams: Int) -> Unit)? = null,
+    private val onError: ((String) -> Unit)? = null,
 ) {
-    private val serverSocket: ServerSocket = TunedSocketFactory.createBoundServerSocket(port)
+    private val serverSocket: ServerSocket = if (sslContext != null) {
+        TunedSocketFactory.createBoundTlsServerSocket(port, sslContext)
+    } else {
+        TunedSocketFactory.createBoundServerSocket(port)
+    }
     private val pendingWorkers = ConcurrentHashMap<WorkerKey, CompletableDeferred<Pair<Socket, DataInputStream>>>()
     private val secureRandom = SecureRandom()
 
@@ -597,19 +640,16 @@ class SingleStreamTransferServer(
             }
 
             scope.launch(Dispatchers.IO) {
-                val activeSocket = try {
-                    if (sslContext != null) {
-                        TlsSecurityManager.wrapServerSocket(sslContext, socket)
-                    } else {
-                        socket
-                    }
+                try {
+                    (socket as? SSLSocket)?.startHandshake()
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    onError?.invoke("TLS handshake error: ${e.javaClass.simpleName}: ${e.message}")
                     try { socket.close() } catch (_: Exception) {}
                     return@launch
                 }
-                handleConnection(activeSocket)
+                handleConnection(socket)
             }
         }
     }
@@ -719,11 +759,20 @@ class SingleStreamTransferServer(
                 )
 
                 val workers = workerDeferreds.map { (seg, def) -> seg to def.await() }
+                onTransferStarted?.invoke(safeRel, fileEntry.size, segments.size)
                 try {
-                    receiveParallelSegments(writeTargetFile, workers)
+                    receiveParallelSegments(
+                        destFile = writeTargetFile,
+                        workers = workers,
+                        onProgress = { bytesReceived ->
+                            onProgress?.invoke(safeRel, bytesReceived, fileEntry.size, segments.size)
+                        },
+                    )
                     if (useStaging) {
                         StagingStorageManager.publishStagedFileToFile(writeTargetFile, destFile)
                     }
+                    onFileReceived?.invoke(destFile, safeRel)
+                    onTransferCompleted?.invoke(safeRel, fileEntry.size, segments.size)
                     val ack = TransferAckPayload(transferId = offer.transferId, verified = true)
                     ProtocolCodec.writeFrame(ctrlOut, MessageType.TRANSFER_ACK, ProtocolCodec.encodeJson(ack))
                 } catch (e: CancellationException) {
@@ -759,10 +808,27 @@ class SingleStreamTransferServer(
                 )
 
                 val (workerSocket, workerIn) = workerDeferred.await()
+                val tarLabel = "${offer.files.size} files (TAR)"
+                onTransferStarted?.invoke(tarLabel, offer.totalBytes, 1)
                 try {
                     workerSocket.use {
-                        receiveTarStream(workerIn, outputDir, offer.totalBytes)
+                        receiveTarStream(
+                            workerIn = workerIn,
+                            outputDir = outputDir,
+                            expectedBytes = offer.totalBytes,
+                            onProgress = { bytesReceived ->
+                                onProgress?.invoke(tarLabel, bytesReceived, offer.totalBytes, 1)
+                            },
+                        )
                     }
+                    for (entry in offer.files) {
+                        val safeRel = FilePreAllocator.sanitizeRelativePath(entry.relativePath)
+                        val extracted = File(outputDir, safeRel)
+                        if (extracted.exists() && extracted.isFile) {
+                            onFileReceived?.invoke(extracted, safeRel)
+                        }
+                    }
+                    onTransferCompleted?.invoke(tarLabel, offer.totalBytes, 1)
                     val ack = TransferAckPayload(transferId = offer.transferId, verified = true)
                     ProtocolCodec.writeFrame(ctrlOut, MessageType.TRANSFER_ACK, ProtocolCodec.encodeJson(ack))
                 } catch (e: CancellationException) {
@@ -825,6 +891,7 @@ class SingleStreamTransferServer(
         suspend fun receiveParallelSegments(
             destFile: File,
             workers: List<Pair<SegmentAssignment, Pair<Socket, DataInputStream>>>,
+            onProgress: ((bytesReceived: Long) -> Unit)? = null,
         ) = coroutineScope {
             val bufferSize = ProtocolConstants.DATA_CHUNK_HEADER_LEN + ProtocolConstants.DEFAULT_CHUNK_SIZE
             val poolSize = BOUNDED_QUEUE_CAPACITY * workers.size.coerceAtLeast(1) + workers.size
@@ -857,6 +924,7 @@ class SingleStreamTransferServer(
             }
 
             try {
+                val totalReceived = AtomicLong(0L)
                 val readerJobs = workers.map { (seg, pair) ->
                     async(Dispatchers.IO) {
                         val workerIn = pair.second
@@ -890,6 +958,7 @@ class SingleStreamTransferServer(
                                     digest.update(buf, ProtocolConstants.DATA_CHUNK_HEADER_LEN, dataLen)
                                     receivedBytes += dataLen
                                     writeQueue.send(ChunkItem(buf, byteOffset, dataLen))
+                                    onProgress?.invoke(totalReceived.addAndGet(dataLen.toLong()))
                                 }
                                 MessageType.SEGMENT_COMPLETE -> {
                                     segmentComplete = SegmentCompletePayload.decode(buf, 0, payloadLen)
@@ -935,6 +1004,7 @@ class SingleStreamTransferServer(
             workerIn: DataInputStream,
             outputDir: File,
             expectedBytes: Long,
+            onProgress: ((bytesReceived: Long) -> Unit)? = null,
         ): ByteArray = coroutineScope {
             val bufferSize = ProtocolConstants.DATA_CHUNK_HEADER_LEN + ProtocolConstants.DEFAULT_CHUNK_SIZE
             val freeBuffers = Channel<ByteArray>(BOUNDED_QUEUE_CAPACITY + 1)
@@ -979,6 +1049,7 @@ class SingleStreamTransferServer(
                             digest.update(buf, ProtocolConstants.DATA_CHUNK_HEADER_LEN, dataLen)
                             receivedBytes += dataLen
                             writeQueue.send(ChunkItem(buf, 0L, dataLen))
+                            onProgress?.invoke(receivedBytes)
                         }
                         MessageType.SEGMENT_COMPLETE -> {
                             segmentComplete = SegmentCompletePayload.decode(buf, 0, payloadLen)
