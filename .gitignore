@@ -1,0 +1,22 @@
+# Rust (linux/)
+/linux/target/
+**/*.rs.bk
+
+# Android & Gradle (android/)
+android/.gradle/
+android/build/
+android/*/build/
+android/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.iml
+.idea/
+.cxx/
+captures/
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
